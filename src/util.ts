@@ -10,7 +10,6 @@ export interface Config {
   // user provided
   input_name?: string;
   input_tag_name?: string;
-  input_repository?: string;
   input_body?: string;
   input_body_path?: string;
   input_files?: string[];
@@ -174,35 +173,40 @@ export const normalizeFilePattern = (
   return normalizeGlobPattern(expandHomePattern(pattern, homeDirectory), platform);
 };
 
-export const paths = (patterns: string[], cwd?: string): string[] => {
-  return patterns.reduce((acc: string[], pattern: string): string[] => {
-    const matches = glob.sync(normalizeFilePattern(pattern), { cwd, dot: true, absolute: false });
-    const resolved = matches
-      .map((p) => (cwd && !pathLib.isAbsolute(p) ? pathLib.join(cwd, p) : p))
-      .filter((p) => {
-        try {
-          return statSync(p).isFile();
-        } catch {
-          return false;
-        }
-      });
-    return acc.concat(resolved);
-  }, []);
+function* patternFiles(
+  pattern: string,
+  cwd?: string,
+  sizes?: Map<string, number>,
+): Generator<string> {
+  // Explicit basenames need no glob walk. Leave paths, escapes, expansion
+  // and metacharacters to glob, including platform-specific normalization.
+  const matches = /^[a-z0-9_-][a-z0-9_.-]*$/i.test(pattern)
+    ? [pattern]
+    : glob.sync(normalizeFilePattern(pattern), { cwd, dot: true, absolute: false });
+  for (const match of matches) {
+    const file = cwd && !pathLib.isAbsolute(match) ? pathLib.join(cwd, match) : match;
+    try {
+      const info = statSync(file);
+      if (info.isFile()) {
+        sizes?.set(file, info.size);
+        yield file;
+      }
+    } catch {
+      // Ignore matches that can no longer be read.
+    }
+  }
+}
+
+export const paths = (patterns: string[], cwd?: string, sizes?: Map<string, number>): string[] => {
+  const files = new Set<string>();
+  for (const pattern of patterns) {
+    for (const file of patternFiles(pattern, cwd, sizes)) files.add(file);
+  }
+  return [...files];
 };
 
 export const unmatchedPatterns = (patterns: string[], cwd?: string): string[] => {
-  return patterns.reduce((acc: string[], pattern: string): string[] => {
-    const matches = glob.sync(normalizeFilePattern(pattern), { cwd, dot: true, absolute: false });
-    const files = matches.filter((p) => {
-      try {
-        const full = cwd && !pathLib.isAbsolute(p) ? pathLib.join(cwd, p) : p;
-        return statSync(full).isFile();
-      } catch {
-        return false;
-      }
-    });
-    return acc.concat(files.length == 0 ? [pattern] : []);
-  }, []);
+  return patterns.filter((pattern) => patternFiles(pattern, cwd).next().done);
 };
 
 export const isTag = (ref: string): boolean => {
@@ -217,5 +221,6 @@ export const normalizeTagName = (tag: string | undefined): string | undefined =>
 };
 
 export const alignAssetName = (assetName: string): string => {
-  return assetName.replace(/ /g, '.');
+  const normalized = assetName.replace(/[ ()]/g, '.');
+  return assetName.startsWith('.') ? `default${normalized}` : normalized;
 };
