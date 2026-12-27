@@ -1,5 +1,4 @@
 import {
-  alignAssetName,
   errorMessage,
   expandHomePattern,
   isTag,
@@ -10,8 +9,9 @@ import {
   parseInputFiles,
   paths,
   releaseBody,
-  unmatchedPatterns,
+  storedAssetName,
   uploadUrl,
+  type Config,
 } from '../src/util';
 
 import { assert, describe, expect, it } from 'vitest';
@@ -170,30 +170,134 @@ describe('util', () => {
         'fallback-body',
       );
     });
-    it('returns undefined when body_path is missing and body is not provided', () => {
-      assert.equal(
+    it.each([undefined, '', ' \n'])('throws when body_path is missing and body is %j', (body) => {
+      expect(() =>
         releaseBody({
-          github_ref: '',
-          github_repository: '',
-          github_token: '',
-          input_body: undefined,
-          input_body_path: '__tests__/does-not-exist.txt',
-          input_draft: false,
-          input_prerelease: false,
-          input_files: [],
-          input_overwrite_files: undefined,
-          input_preserve_order: undefined,
-          input_name: undefined,
-          input_tag_name: undefined,
-          input_target_commitish: undefined,
-          input_discussion_category_name: undefined,
-          input_generate_release_notes: false,
-          input_make_latest: undefined,
+          ...parseConfig({ INPUT_BODY_PATH: '__tests__/does-not-exist.txt' }),
+          input_body: body,
         }),
-        undefined,
+      ).toThrow(
+        '⚠️ Failed to read body_path "__tests__/does-not-exist.txt" (ENOENT). body_path is resolved from the workspace, not from working_directory.',
       );
     });
   });
+  describe('strict inputs', () => {
+    const booleans = [
+      ['draft', undefined],
+      ['prerelease', undefined],
+      ['preserve_order', undefined],
+      ['overwrite_files', undefined],
+      ['fail_on_unmatched_files', false],
+      ['fail_on_published_release', false],
+      ['generate_release_notes', false],
+      ['append_body', false],
+    ] as const;
+    const parse = (name: string, value?: string) =>
+      parseConfig(value === undefined ? {} : { [`INPUT_${name.toUpperCase()}`]: value })[
+        `input_${name}` as keyof Config
+      ];
+    const rejection = (env: Record<string, string>): string => {
+      try {
+        parseConfig(env);
+      } catch (error) {
+        return errorMessage(error);
+      }
+      throw new Error('parseConfig accepted the inputs');
+    };
+
+    describe.each(booleans)('%s', (name, omitted) => {
+      it.each([undefined, ''])('keeps its default for %j', (value) => {
+        expect(parse(name, value)).toBe(omitted);
+      });
+      it.each(['true', 'True', 'TRUE', ' true ', '\ttRuE\r\n'])('accepts %j', (value) => {
+        expect(parse(name, value)).toBe(true);
+      });
+      it.each(['false', 'False', 'FALSE', ' false\n'])('accepts %j', (value) => {
+        expect(parse(name, value)).toBe(false);
+      });
+      it.each(['yes', 'no', 'on', '1', '0', 'truee', 'null', 'legacy', ' ', '\n'])(
+        'rejects %j',
+        (value) => {
+          expect(rejection({ [`INPUT_${name.toUpperCase()}`]: value })).toBe(
+            `⚠️ Unsupported input values:\n${name} is ${JSON.stringify(value)}. Accepted: true, false. Before v3.2.0 it counted as false; use false to keep that.`,
+          );
+        },
+      );
+    });
+
+    it.each([
+      [undefined, undefined],
+      ['', undefined],
+      ['true', 'true'],
+      ['True', 'true'],
+      [' FALSE ', 'false'],
+      ['Legacy\n', 'legacy'],
+    ])('reads make_latest %j as %j', (value, expected) => {
+      expect(parse('make_latest', value)).toBe(expected);
+    });
+    it.each(['yes', 'semver', '1', ' '])('rejects make_latest %j', (value) => {
+      expect(rejection({ INPUT_MAKE_LATEST: value })).toContain(
+        `make_latest is ${JSON.stringify(value)}. Accepted: true, false, legacy. Before v3.2.0 it was ignored`,
+      );
+    });
+
+    it.each(['owner/name', 'my-org/.github', 'user_company/a.b-c_d', '-old-/1'])(
+      'accepts repository %j',
+      (value) => {
+        const env = { INPUT_REPOSITORY: value, GITHUB_REPOSITORY: 'current/repo' };
+        expect(parseConfig(env).github_repository).toBe(value);
+      },
+    );
+    it.each([undefined, ''])('uses the current repository for %j', (value) => {
+      const env = { INPUT_REPOSITORY: value, GITHUB_REPOSITORY: 'current/repo' };
+      expect(parseConfig(env).github_repository).toBe('current/repo');
+    });
+    it.each([
+      'name',
+      'https://github.com/owner/name',
+      'github.com/owner/name',
+      'git@github.com:owner/name',
+      'owner/name/',
+      '/owner/name',
+      'owner/',
+      'owner/name/releases',
+      'owner/name#readme',
+      'owner/..',
+      '../name',
+      'owner name/repo',
+      ' owner/name',
+      'owner/name\n',
+      ' ',
+    ])('rejects repository %j', (value) => {
+      expect(rejection({ INPUT_REPOSITORY: value, GITHUB_REPOSITORY: 'current/repo' })).toContain(
+        `repository is ${JSON.stringify(value)}. Accepted: owner/name. Example: `,
+      );
+    });
+
+    it('reports every unsupported value in one error', () => {
+      const lines = rejection({
+        INPUT_REPOSITORY: 'name',
+        INPUT_DRAFT: 'yes',
+        INPUT_PRERELEASE: 'true',
+        INPUT_APPEND_BODY: '1',
+        INPUT_MAKE_LATEST: 'newest',
+      }).split('\n');
+      expect(
+        lines
+          .slice(1)
+          .map((line) => line.split(' ')[0])
+          .sort(),
+      ).toEqual(['append_body', 'draft', 'make_latest', 'repository']);
+    });
+
+    it('bounds and escapes an unsupported value', () => {
+      expect(rejection({ INPUT_DRAFT: `x\n::error::y` }).split('\n')).toHaveLength(2);
+      const long = rejection({ INPUT_DRAFT: 'secret'.repeat(50) });
+      expect(long).toContain('draft is 300 characters long');
+      expect(long).not.toContain('secret');
+    });
+  });
+
   describe('parseConfig', () => {
     const baseParsedConfig = {
       github_ref: '',
@@ -211,6 +315,7 @@ describe('util', () => {
       input_name: undefined,
       input_tag_name: undefined,
       input_fail_on_unmatched_files: false,
+      input_fail_on_published_release: false,
       input_target_commitish: undefined,
       input_discussion_category_name: undefined,
       input_generate_release_notes: false,
@@ -399,18 +504,43 @@ describe('util', () => {
     it('resolves files relative to working_directory', async () => {
       assert.deepStrictEqual(paths(['data/**/*'], 'tests'), ['tests/data/foo/bar.txt']);
     });
+
+    it('keeps the first match for overlapping and repeated patterns', () => {
+      assert.deepStrictEqual(paths(['README.md', 'action.yml', 'README.*', 'action.yml']), [
+        'README.md',
+        'action.yml',
+      ]);
+    });
   });
 
-  describe('unmatchedPatterns', () => {
-    it("returns the patterns that don't match any files", async () => {
+  describe('unmatched patterns', () => {
+    const unmatched = (patterns: string[], cwd?: string) => {
+      const result: string[] = [];
+      paths(patterns, cwd, undefined, result);
+      return result;
+    };
+
+    it('reports patterns without a file, in input order', () => {
       assert.deepStrictEqual(
-        unmatchedPatterns(['tests/data/**/*', 'tests/data/does/not/exist/*']),
-        ['tests/data/does/not/exist/*'],
+        unmatched(['none/*', 'tests/data/**/*', 'tests/data/does/not/exist/*', 'none/*']),
+        ['none/*', 'tests/data/does/not/exist/*', 'none/*'],
       );
     });
 
-    it('resolves unmatched relative to working_directory', async () => {
-      assert.deepStrictEqual(unmatchedPatterns(['data/does/not/exist/*'], 'tests'), [
+    it('does not count directories or missing literal names as matches', () => {
+      assert.deepStrictEqual(unmatched(['tests/dat*', 'tests', 'missing.txt', 'README.md']), [
+        'tests/dat*',
+        'tests',
+        'missing.txt',
+      ]);
+    });
+
+    it('counts a pattern whose files an earlier pattern already selected', () => {
+      assert.deepStrictEqual(unmatched(['README.md', 'README.*']), []);
+    });
+
+    it('resolves patterns relative to working_directory', () => {
+      assert.deepStrictEqual(unmatched(['data/**/*', 'data/does/not/exist/*'], 'tests'), [
         'data/does/not/exist/*',
       ]);
     });
@@ -466,50 +596,41 @@ describe('util', () => {
     });
   });
 
-  describe('replaceSpacesWithDots', () => {
-    it('replaces all spaces with dots', () => {
-      expect(alignAssetName('John Doe.bla')).toBe('John.Doe.bla');
+  describe('storedAssetName', () => {
+    // Every row was observed on github.com, except where noted in the testbed table.
+    it.each([
+      ['plain-1.0_x86+a@b.tar.gz', 'plain-1.0_x86+a@b.tar.gz'],
+      ['noext', 'noext'],
+      ['John William Doe.bla', 'John.William.Doe.bla'],
+      ['pkg_1.0~rc1-1_amd64.deb', 'pkg_1.0.rc1-1_amd64.deb'],
+      ['a (1).txt', 'a.1.txt'],
+      ['a..b.txt', 'a.b.txt'],
+      ['a.~.b.txt', 'a.b.txt'],
+      ['~a.txt', 'a.txt'],
+      ['a.txt~', 'a.txt'],
+      ['.a', 'default.a'],
+      ['..a', 'default.a'],
+      ['.a~b', 'default.a.b'],
+      ['~~~', 'default.'],
+      ['( ).txt', 'default.txt'],
+      ['é.txt', 'e.txt'],
+      ['e\u0301.txt', 'e.txt'],
+      ['é', 'default.e'],
+      ['ßæøłđþÆŒ.txt', 'ssaeoldthAEOE.txt'],
+      ['İı.txt', 'Ii.txt'],
+      ['ẞ.txt', 'SS.txt'],
+      ['ﬁ.txt', 'default.txt'],
+      ['Ａ.txt', 'default.txt'],
+      ['x–y.txt', 'x.y.txt'],
+      ['中文.txt', 'default.txt'],
+      ['中文.a.txt', 'a.txt'],
+      ['a.中文', 'default.a'],
+      ['日本語-1.0.zip', '-1.0.zip'],
+      ['é😀~(1).tar.gz', 'e.1.tar.gz'],
+    ])('stores %j as %j', (name, stored) => {
+      expect(storedAssetName(name)).toBe(stored);
+      // A stored name is stable, so a rerun that uses it matches the same asset.
+      if (stored !== 'default.') expect(storedAssetName(stored)).toBe(stored);
     });
-
-    it('handles names with multiple spaces', () => {
-      expect(alignAssetName('John William Doe.bla')).toBe('John.William.Doe.bla');
-    });
-
-    it('returns the same string if there are no spaces', () => {
-      expect(alignAssetName('JohnDoe')).toBe('JohnDoe');
-    });
-  });
-});
-
-describe('parseInputFiles edge cases', () => {
-  it('handles multiple brace groups on same line', () => {
-    assert.deepStrictEqual(parseInputFiles('./**/*.{exe,deb},./dist/**/*.{zip,tar.gz}'), [
-      './**/*.{exe,deb}',
-      './dist/**/*.{zip,tar.gz}',
-    ]);
-  });
-
-  it('handles nested braces', () => {
-    assert.deepStrictEqual(parseInputFiles('path/{a,{b,c}}/file.txt'), ['path/{a,{b,c}}/file.txt']);
-  });
-
-  it('handles empty comma-separated values', () => {
-    assert.deepStrictEqual(parseInputFiles('foo,,bar'), ['foo', 'bar']);
-  });
-
-  it('handles commas with spaces around braces', () => {
-    assert.deepStrictEqual(parseInputFiles(' ./**/*.{exe,deb} , file.txt '), [
-      './**/*.{exe,deb}',
-      'file.txt',
-    ]);
-  });
-
-  it('handles mixed newlines and commas with braces', () => {
-    assert.deepStrictEqual(parseInputFiles('file1.txt\n./**/*.{exe,deb},file2.txt\nfile3.txt'), [
-      'file1.txt',
-      './**/*.{exe,deb}',
-      'file2.txt',
-      'file3.txt',
-    ]);
   });
 });

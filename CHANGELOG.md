@@ -1,3 +1,114 @@
+## 3.2.0
+
+This release can protect published releases from accidental changes, keeps unrelated drafts apart, and rejects input values that used to be misread. Creating a release is also about three seconds faster on GitHub.
+
+### Before upgrading
+
+If you use `@v3`, you get this release automatically. The following now fail before anything is sent to GitHub. One error lists every unsupported value.
+
+| Input | Now fails | What to do |
+| --- | --- | --- |
+| Boolean inputs | Anything except `true` or `false`, such as `yes`, `1`, `0`, `no` or only spaces | Such a value counted as `false`. Use `false` to keep that, or `true` if you meant it. v3.1.1 warns about it. |
+| `make_latest` | Anything except `true`, `false` or `legacy` | Such a value was ignored. Remove it to keep that. v3.1.1 warns about it. |
+| `repository` | Anything except `owner/name`, such as a URL or a trailing slash | Use `owner/name`. |
+| `body_path` | A file that cannot be read, without `body` or `generate_release_notes: true` | Fix the path. It is resolved from the workspace. For an optional file, use `${{ hashFiles('notes.md') && 'notes.md' \|\| '' }}`. |
+| `generate_release_notes` | `true` without a tag, even for a draft | Set `tag_name`. |
+
+Letter case and surrounding spaces do not matter, and empty or omitted inputs keep their defaults. `make_latest: True` was ignored before and is applied now.
+
+**Drafts without a tag.** A run without a tag now updates only a draft with exactly the same `name`. If the name changes on every run, for example because it contains a date, each run creates a new draft. If several drafts have that name, the step fails and lists them.
+
+**Logs.** Several log and error texts are different. Use the outputs instead of parsing the log.
+
+### Protect a published release
+
+```yaml
+- uses: softprops/action-gh-release@v3
+  with:
+    files: dist/*
+    fail_on_published_release: true
+```
+
+With this new input, the step fails before it changes or uploads anything if the tag already has a published release. Published prereleases count too. Drafts do not count, so a failed job can be rerun. It is a check, not a lock: runs that can overlap still need a concurrency group. The default is `false` (#938, #944).
+
+### Fixes
+
+- Never turn a published release back into a draft. If someone published a release while a run was updating it, the update could take it offline again. Earlier versions are affected (#946).
+- Reuse a draft without a tag only if its name matches. Before, a run could overwrite an unrelated draft (#935).
+- Replace and label assets again when `repository` holds a former repository name. This failed since v3.1.0 (#939).
+- Accept a release that another run published at the same moment. Since v3.1.0 the later run failed with "Published releases must have a valid tag". The action never repeats the rejected request, and warns that this run's `make_latest` or `prerelease` value may not have been applied. The run can still fail if the other one needs more than about a second to publish; the release itself is complete either way (#942, #943).
+- Apply the requested name, notes and other fields when an older release becomes visible only after creating one (#935).
+- Retry temporary errors in all remaining release reads (#936).
+- Warn when `fail_on_unmatched_files` is `true` and `files` is empty. A later version will fail (#937, #945).
+- Explain a missing tag, a denied release write, and `files` patterns that match only directories, each with the fix (#939).
+
+### Performance
+
+- Create a release without a two-second wait. On GitHub, creating a draft with one small file took 3.3 to 4.0 seconds, compared with 6.4 to 7.5 seconds for v3.1.1 (#941).
+- Search each `files` pattern once instead of twice (#936).
+- On servers that do not report asset digests, check large replacements with far fewer requests. Replacing 200 files next to 1,000 others took 212 read requests instead of 2,412 (#936).
+
+Upload speed and the limit of eight unresolved replacements are unchanged.
+
+### Compatibility
+
+- One publisher per release is still the supported setup. GitHub has no atomic way to replace an asset, so runs that replace the same file at the same time can still lose it (#875).
+- Tested on GitHub.com with Linux, Windows and macOS runners, and with Gitea 1.24 and 1.26. GitHub Enterprise Server and live immutable releases were not tested.
+- The README now starts with four complete workflows, and there is a security policy (#940).
+
+## 3.1.1
+
+This patch fixes regressions in 3.1.0. Reruns work again for files that GitHub renames, such as `pkg_1.0~rc1.deb`, `app (1).zip` or accented names, and an unclear response to the final publish request no longer fails a finished release.
+
+- Replace assets that GitHub renamed on upload, instead of failing with "Ambiguous release asset". A label alone still never authorizes a deletion (#923).
+- Fail before changing a release when two different files would get the same name on GitHub, for example `app~1.zip` and `app.1.zip`, or names that differ only in case. This includes a file already on the release, which `overwrite_files: false` could skip over. Servers that keep filenames, such as Gitea, compare exact names (#923, #932).
+- After a server error or lost response while publishing, check the release and continue if it is published, or publish the unchanged draft once more. Show GitHub's reason when it rejects the request (#925, #932).
+- Keep verified uploads when the optional label update fails or is rate limited (#926).
+- Accept `true` and `false` in any letter case, so `draft: 'True'` keeps a draft (#928).
+- Warn when a draft without a tag updates a draft with a different name (#929).
+- Correct the documentation for the `tag_name` default, glob escaping on Windows and `token` (#927).
+
+**Check your inputs.** Other boolean values, such as `yes` or `1`, still count as `false`, but now log a warning that names the effect. `overwrite_files: 'no'` keeps existing assets. v3.2.0 will reject these values. `overwrite_files: 'TRUE'` now replaces assets; before, it silently skipped them.
+
+**File patterns.** With the updated glob library (#922), a range with a zero-padded step, such as `file{1..10..02}.zip`, no longer pads its results: it matches `file1.zip`, not `file01.zip`, as in Bash. Pad an endpoint to keep the old names: `file{01..10..2}.zip`.
+
+**Known limitation.** Since 3.1.0, replacing or labeling assets fails if `repository` still names a repository by its former name. Nothing is deleted. Use the current name.
+
+## 3.1.0
+
+This release adds three outputs for downstream steps, bounds upload resource use and checks the provider's asset inventory before publishing a draft. It keeps the Node 24 runtime and existing input defaults.
+
+**Before upgrading:** give each asset a unique filename, including after provider normalization. Distinct paths with conflicting names now fail instead of letting the last upload win. Overlapping globs that select the same path still upload it once. A rejected upload, ambiguous replacement or unresolved upload ID fails the step rather than reporting an unverified result.
+
+**Replacement tradeoff:** uploads of new files can overlap more than replacements. Replacing many existing files can take longer than in v3.0.6 because the action limits unresolved replacements to eight per invocation. This is not rollback protection. Keep one publisher per release and inspect the inventory after an interruption.
+
+- Use `created` and `tag_name` to distinguish a newly created release from a reused one, and `body` to read the final release notes (#900, #901).
+- Replacement now checks the local file before deleting the old asset. Parallel uploads are bounded and active uploads finish before an error is reported. Replacement is still non-atomic; use one publisher per release (#888, #889).
+- A display label or duplicate-upload error no longer authorizes deleting another asset (#914).
+- Refuse prohibited changes to known immutable releases. Stop new deletions at terminal response headers and report unresolved original IDs after in-flight work drains (#916, #917).
+- Preserve omitted titles, distinguish note-generation errors from missing releases, and keep all 125,000 Unicode characters before truncating with a warning (#892, #893, #895).
+- Improve retry diagnostics and transient read handling. Check uploaded IDs and available SHA-256 digests before publishing drafts. Incomplete listings are refreshed once; unresolved uploads fail the step (#915).
+- Reject failed POSTs and mismatched digests instead of claiming an unconfirmed asset. Label recovery only touches the uploaded ID. Providers without digests remain supported (#905, #906).
+- Stop polling when post-create reads exhaust their budget or encounter access errors. A lost creation response is reconciled against the actual truncated notes (#908).
+- Let small files upload in parallel without keeping each file open for the whole request. Large files still stream, and `preserve_order` remains strictly sequential.
+
+## 3.0.6
+
+- maintenance release with updated dependencies
+
+## 3.0.5
+
+Release reruns now replace generated notes instead of duplicating them, and asset-only runs skip unchanged release metadata. Explicitly requested edits still fail if GitHub denies them. Draft discovery avoids downloading unrelated releases' asset lists, and overlapping file patterns upload each matched path once.
+
+- Notes and metadata: @ump45nose (#844) and @danoli3 (#852), integrated in #872. With `generate_release_notes: true`, reruns replace existing notes, including manual edits. Supply `body` or `body_path` on each run to keep an introduction. Set `append_body: true` only if you want the old text and another generated block.
+- Draft lookup: @cxzhong (#834), integrated in #871. A draft deleted by another job during lookup no longer hides other matching drafts. Servers without a GraphQL endpoint retain a REST fallback.
+- Overlapping globs: @simpleqt (#860). This deduplicates matched paths, not distinct files with the same asset name.
+- Documentation and maintenance: corrected CI badge by @sarankumar1325 (#858); dependency updates in #870.
+
+## 3.0.4
+
+- maintenance release with updated dependencies
+
 ## 3.0.3
 
 `3.0.3` is a maintenance release with updated dependencies. It also safely
